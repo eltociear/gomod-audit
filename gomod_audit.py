@@ -47,7 +47,49 @@ import struct
 import zipfile
 import zlib
 
-__version__ = "0.2.2"
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
+__version__ = "0.2.3"
 
 PROXY = os.environ.get("GOMOD_AUDIT_PROXY", "https://proxy.golang.org").rstrip("/")
 GO_EXT = (".go",)
@@ -205,7 +247,7 @@ NEEDLES = {
     "env_read": ("os.Getenv", "os.LookupEnv", "os.Environ"), "unsafe_load": ("plugin.Open", "syscall.", "dlopen"),
     "tls_disabled": ("InsecureSkipVerify",), "raw_ip_url": ("://", ":"),
 }
-_COMPILED = [(sev, pg, re.compile(rx, re.M)) for sev, groups in PATTERNS.items() for pg in groups for rx in pg["regexes"]]
+_COMPILED = [(sev, pg, _rx(rx, re.M)) for sev, groups in PATTERNS.items() for pg in groups for rx in pg["regexes"]]
 
 
 _ALL_NEEDLES = sorted({n for v in NEEDLES.values() for n in v}, key=len, reverse=True)
@@ -231,12 +273,12 @@ def _has(text, pid, present=None):
     return any(n in text for n in NEEDLES[pid])
 
 
-_PAYLOAD_RE = [(pid, re.compile(rx, re.I)) for pid, rxs in PAYLOAD.items() for rx in rxs]
+_PAYLOAD_RE = [(pid, _rx(rx, re.I)) for pid, rxs in PAYLOAD.items() for rx in rxs]
 PAYLOAD_NEEDLES = ("trufflehog", "curl", "wget", "/dev/", "bash", "nc ", "ncat", "socat", "mkfifo", "rm -", "mkfs", "shred", "iex",
                    "invoke-", "powershell", "format ")
 NET_RE = re.compile(NET_SEND)
 EXEC_RE = re.compile(EXEC_SINK)
-EXFIL_RE = re.compile(EXFIL_HOST + "|" + HARDCODED_CHAT, re.I)
+EXFIL_RE = _rx(EXFIL_HOST + "|" + HARDCODED_CHAT, re.I)
 RAWIP_RE = re.compile(RAW_IP_URL + "|" + RAW_IP_PORT)
 CHECKSUM_RE = re.compile(CHECKSUM)
 # actual sends (not client construction / references) - used for import-time network
@@ -249,7 +291,7 @@ CHMOD_RE = re.compile(r"\bos\.Chmod\s*\([^\n]{0,80}0o?[0-7]*[157][0-7]{0,2}\b|\b
 CONN_IO_RE = re.compile(r"\bbufio\.New(?:Reader|Scanner)\s*\(\s*\w*(?:conn|Conn|c|sock|s)\w*\s*\)|\.Stdin\s*=\s*\w*(?:conn|Conn|sock)\w*|\.Stdout\s*=\s*\w*(?:conn|Conn|sock)\w*|\.Read\s*\(\s*buf")
 DIAL_RE = re.compile(r"\bnet\.Dial(?:Timeout|TCP)?\s*\(|\btls\.Dial\s*\(|\.Dial(?:Context)?\s*\(\s*(?:ctx\s*,\s*)?\"tcp\"")
 # command output written back to the connection it came from
-CONN_OUT_RE = re.compile(r"\bfmt\.Fprint\w*\s*\(\s*\w*(?:conn|Conn|sock)\w*\s*,|\b\w*(?:conn|Conn|sock)\w*\.Write\s*\(")
+CONN_OUT_RE = _rx(r"\bfmt\.Fprint\w*\s*\(\s*\w*(?:conn|Conn|sock)\w*\s*,|\b\w*(?:conn|Conn|sock)\w*\.Write\s*\(")
 # encrypting what is about to be sent (a collector hiding its loot from the paste service / network)
 ENCRYPT_RE = re.compile(r"\baes\.NewCipher\s*\(|\.XORKeyStream\s*\(|\bchacha20\w*\.New\w*\s*\(|\brsa\.EncryptPKCS1v15\s*\(|\bbox\.Seal\s*\(")
 HARDCODED_CHAT_RE = re.compile(HARDCODED_CHAT, re.I)
@@ -270,7 +312,7 @@ STRING_ONLY_OK = re.compile(r"\b(?:fmt\.(?:Print|Sprint|Fprint|Errorf)\w*|log\.\
 # ---------------------------------------------------------------------------
 # Go lexing (comment / string spans) - regex driven, runs in C
 # ---------------------------------------------------------------------------
-_LEX = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:[^\"\\\n]|\\.)*\"|`[^`]*`|'(?:[^'\\\n]|\\.)+'", re.S)
+_LEX = re.compile(r"//[^\n]*|/\*.*?(?:\*/|\Z)|\"(?:[^\"\\\n]|\\.)*\"|`[^`]*`|'(?:[^'\\\n]|\\.)+'", re.S)
 _ESC = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "\"": "\"", "'": "'", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 
 
@@ -392,7 +434,7 @@ class GoFile(object):
                 match[stack.pop()] = p
         self._match = match
         opens = sorted(match)
-        for m in re.finditer(r"^func\s*(\([^)]*\))?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\(", fb, re.M):
+        for m in re.finditer(r"^func\s{0,40}(\([^)]*\))?\s{0,40}([A-Za-z_]\w*)\s{0,40}(?:\[[^\]\n]*\])?\s{0,40}\(", fb, re.M):
             # walk past the parameter list and results to the body brace
             i = m.end()
             depth = 1
@@ -421,7 +463,7 @@ class GoFile(object):
             if body is None or body not in match:
                 continue
             self.funcs.append((m.group(2), m.group(1) or "", body, match[body] + 1))
-        for m in re.finditer(r"^type\s+(?:\w+\s*(?:\[[^\]\n]*\])?\s+(?:struct|interface)\s*\{|\()", fb, re.M):
+        for m in re.finditer(r"^type\s{1,40}(?:\w+\s{0,40}(?:\[[^\]\n]*\])?\s{1,40}(?:struct|interface)\s{0,40}\{|\()", fb, re.M):
             s = m.end() - 1
             if fb[s] == "{" and s in match:
                 self.type_spans.append((m.start(), match[s] + 1))
@@ -453,9 +495,9 @@ class GoFile(object):
 # String resolution: literals, concatenations, string-array reassembly, base64/hex/bytes
 # ---------------------------------------------------------------------------
 _STR_LIT = r"(?:\"(?:[^\"\\\n]|\\.)*\"|`[^`]*`)"
-_ARRAY_RE = re.compile(r"\b(\w+)\s*(?::=|=)\s*\[\]string\s*\{((?:\s*" + _STR_LIT + r"\s*,?)+)\s*\}", re.S)
+_ARRAY_RE = re.compile(r"\b(\w+)\s*(?::=|=)\s*\[\]string\s*\{(\s*(?:" + _STR_LIT + r"\s*(?:,\s*)?)+)\}", re.S)
 _INTARR_RE = re.compile(r"\b(\w+)\s*(?::=|=)\s*\[\](?:int|byte|uint8)\s*\{([\d\s,xXa-fA-F]+)\}")
-_ASSIGN_RE = re.compile(r"(?:^|[;{(]|\bvar\b|\bconst\b)[ \t]*(\w+)[ \t]*(?:[\w.\[\]*]+[ \t]*)?(?::=|=)[ \t]*(?!=)([^\n;]+(?:\+[ \t]*\n[^\n;]+)*)", re.M)
+_ASSIGN_RE = re.compile(r"(?:^|[;{(]|\bvar\b|\bconst\b)[ \t]*(\w+)\b[ \t]*(?:[\w.\[\]*]+[ \t]*)?(?::=|=)[ \t]*(?!=)([^\n;]+(?:\+[ \t]*\n[^\n;]+)*)", re.M)
 _INDEX_TERM = re.compile(r"^(\w+)\s*\[\s*(\d+)\s*\]$")
 _B64_CALL = re.compile(r"base64\.(?:Std|URL|RawStd|RawURL)Encoding\.DecodeString\s*\(\s*(" + _STR_LIT + r")\s*\)")
 _HEX_CALL = re.compile(r"hex\.DecodeString\s*\(\s*(" + _STR_LIT + r")\s*\)")
@@ -633,7 +675,7 @@ class Resolver(object):
                 if t in self.obf:
                     kinds.add(self.obf[t])
                 continue
-            m = _B64_CALL.match(t) or re.match(r"^string\s*\(\s*(?:\w+\s*\(\s*)?" + _B64_CALL.pattern + r"\s*\)?\s*\)$", t)
+            m = _B64_CALL.match(t) or re.match(r"^string\s{0,40}\(\s{0,40}(?:\w+\s{0,40}\(\s{0,40})?" + _B64_CALL.pattern + r"\s{0,40}\)?\s{0,40}\)$", t)
             if m:
                 v = self._decode("base64", go_unquote(m.group(1)))
                 if v is None:
@@ -687,7 +729,7 @@ def file_kind(path):
 
 _BUILD_TAG = re.compile(r"^//go:build\s+(.+)$|^// \+build\s+(.+)$", re.M)
 _OS_NAMES = r"(?:linux|darwin|windows|freebsd|openbsd|netbsd|android|ios|solaris|illumos|aix|plan9|dragonfly|js|wasip1)"
-_OS_SUFFIX = re.compile(r"_" + _OS_NAMES + r"(?:_(?:amd64|arm64|386|arm|mips\w*|ppc64\w*|riscv64|s390x|wasm|loong64))?\.go$")
+_OS_SUFFIX = _rx(r"_" + _OS_NAMES + r"(?:_(?:amd64|arm64|386|arm|mips\w*|ppc64\w*|riscv64|s390x|wasm|loong64))?\.go$")
 
 
 def build_constraint(gf):
@@ -718,7 +760,7 @@ def cgo_preamble(gf):
         i -= 1
     s = gf.comments[i][0]
     raw = gf.text[s:e]
-    raw = re.sub(r"^\s*//", "", raw, flags=re.M)
+    raw = re.sub(r"^[ \t]*//", "", raw, flags=re.M)
     raw = raw.replace("/*", "  ").replace("*/", "  ")
     return (raw, s)
 
@@ -767,7 +809,7 @@ class PkgIndex(object):
                 if "=" not in seg:
                     continue
                 # only `var` declarations: skip imports/consts and func-signature leftovers
-                for vm in re.finditer(r"^var\s*(?:\(|[\w, ]+(?:\s+[\w.*\[\]]+)?\s*=)", seg, re.M):
+                for vm in re.finditer(r"^var\s{0,40}(?:\(|[\w, ]+(?:\s{1,40}[\w.*\[\]]+)?\s{0,40}=)", seg, re.M):
                     vs = s + vm.start()
                     ve = self._var_end(gf, vs, e)
                     for r in _strip_func_literals(gf, vs, ve, "package var initialiser"):
@@ -988,7 +1030,7 @@ def scan_go_file(gf, findings, info, regions, kind, res=None):
                 add("CRITICAL", pid, name, desc + " [//go:generate]", m.start(), pm.group(0), _ctx="go:generate")
             if EXFIL_RE.search(cmd):
                 add("HIGH", "exfil_host", "Exfiltration Endpoint", "go:generate contacts a collector host", m.start(), cmd)
-            if re.search(r"\b(?:curl|wget)\s+[^\n]*https?://", cmd):
+            if re.search(r"\b(?:curl|wget)\s{1,40}[^\n]*https?://", cmd):
                 add("LOW", "generate_download", "Download in go:generate",
                     "go:generate fetches a remote resource (runs on the developer / CI machine)", m.start(), cmd)
     # 6. cgo preamble (C compiled into the package; constructors run at load time)
@@ -1063,7 +1105,7 @@ def scan_go_file(gf, findings, info, regions, kind, res=None):
             # is shown to the user, not run - unless the same function executes commands
             line = gf.line_text(it["line"]) if it["line"] else ""
             body = region_text(pos)
-            am = re.match(r"^\s*(?:(?:var|const)\s+)?(\w+)\s*(?:[\w.\[\]*]+\s*)?(?::=|=)", line)
+            am = re.match(r"^\s{0,40}(?:(?:var|const)\s{1,40})?(\w+)\b\s{0,40}(?:[\w.\[\]*]+\s{0,40})?(?::=|=)", line)
             flows = bool(am) and any(re.search(r"\b%s\b" % re.escape(am.group(1)), inner) for inner in exec_inners)
             imp_exec = ctx_of(pos)[0] == "import" and EXEC_RE.search(text)
             if STRING_ONLY_OK.search(line) or not (flows or imp_exec or EXEC_RE.search(line)):
@@ -1310,6 +1352,7 @@ def _summarise(findings, info, label):
 
 def scan(content, label="<text>", import_time=True):
     """Scan a bare string of Go code. Treated as import-time code by default (the conservative case)."""
+    content = _unpad(content)
     if not re.search(r"^package\s+\w+", content, re.M):
         content = "package x\n" + content
     findings, info = [], []
@@ -1380,7 +1423,7 @@ def files_from_zip(data):
                 name = name[slash + 1:] if slash > 0 else name
             if name != "go.mod" and not name.endswith(GO_EXT + C_EXT):
                 continue
-            out[name] = zf.read(zi).decode("utf-8", "replace")
+            out[name] = _text(zf.read(zi))
     if not out:
         return out
     # a plain zip of a repo with a single top-level folder
@@ -1404,8 +1447,8 @@ def files_from_dir(root):
             try:
                 if os.path.getsize(p) > MAX_FILE:
                     continue
-                with open(p, encoding="utf-8", errors="replace") as fh:
-                    out[rel] = fh.read()
+                with open(p, "rb") as fh:
+                    out[rel] = _text(fh.read())
             except OSError:
                 pass
     return out
@@ -1470,7 +1513,7 @@ def files_from_remote_zip(url):
                                                          struct.unpack("<H", cd[i + 30:i + 32])[0],
                                                          struct.unpack("<H", cd[i + 32:i + 34])[0],
                                                          struct.unpack("<I", cd[i + 42:i + 46])[0])
-        name = cd[i + 46:i + 46 + nlen].decode("utf-8", "replace")
+        name = _text(cd[i + 46:i + 46 + nlen])
         i += 46 + nlen + xlen + clen
         if usize <= MAX_FILE and not name.endswith("/") and _wanted(name):
             ents.append((off, csize, method, name))
@@ -1501,7 +1544,7 @@ def files_from_remote_zip(url):
             data = zlib.decompressobj(-15).decompress(raw) if method == 8 else raw
             at = name.find("@")
             sl = name.find("/", at) if at > 0 else -1
-            out[name[sl + 1:] if sl > 0 else name] = data.decode("utf-8", "replace")
+            out[name[sl + 1:] if sl > 0 else name] = _text(data)
     return out
 
 
@@ -1612,7 +1655,7 @@ def main(argv=None):
                     targets.append((a, (lambda p=a: scan_module(files_from_dir(os.path.dirname(p) or "."), p))))
                 else:
                     targets.append((a, (lambda p=a: scan_module(
-                        {os.path.basename(p): open(p, encoding="utf-8", errors="replace").read()}, p))))
+                        {os.path.basename(p): _text(open(p, "rb").read())}, p))))
             else:
                 targets.append((a, (lambda s=a: audit_remote(s))))
     results, worst = [], "SAFE"
